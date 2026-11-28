@@ -46,7 +46,7 @@ function vault(ctx) {
     shown = true;
     box.replaceChildren(
       el('h2', { text: 'THE VAULT IS OPEN' }),
-      el('p', { class: 'head', text: `Three households. Three photos. Three words. One password. Bring your photo and your word to HQ on ${meetup} — the Masterminds are holding the gifts.` }),
+      el('p', { class: 'head', text: `Four households. Four photos. Four words. One password. Bring your photo and your word to HQ on ${meetup} — the Masterminds are holding the gifts.` }),
       el('p', {}, el('span', { class: 'stamp big thump', text: 'Mastermind' })));
   }
 
