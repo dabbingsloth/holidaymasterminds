@@ -3,6 +3,7 @@
 import { db, doc, collection, getDoc, getDocs, setDoc, writeBatch, Timestamp, serverTimestamp } from './fb.js';
 import { el, pad2, fmtPT, normalize, sha256Hex, unlockTimes, todayPT, TYPES } from './common.js';
 import { requireAdmin } from './admin-auth.js';
+import { vigenereEncode, vigenereDecode } from './puzzles/vigenere.js';
 
 const root = document.getElementById('app');
 
@@ -91,7 +92,7 @@ function scheduleSection() {
     el('h2', { text: '1 · Schedule' }),
     el('div', { class: 'grid2' },
       el('div', {}, el('label', { for: 'start', text: 'Day 1 date (unlocks at midnight Pacific):' }), start),
-      el('div', {}, el('label', { for: 'meetup', text: 'Meetup date (shown in the vault, e.g. "Christmas Day, Dec 25"):' }), meetup)),
+      el('div', {}, el('label', { for: 'meetup', text: 'Meetup date (shown in the Day 12 final message, e.g. "Christmas Day, Dec 25"):' }), meetup)),
     el('div', { class: 'toolbar' },
       el('button', { class: 'btn btn-primary', type: 'button', text: 'Save schedule', onclick: () => save(start.value) }),
       el('button', { class: 'btn btn-small', type: 'button', text: 'TEST: start today', onclick: () => save(todayPT(0)) }),
@@ -142,7 +143,7 @@ function householdsSection() {
       return el('div', { class: 'hh-card', style: 'margin:12px 0' },
         el('div', { class: 'grid2' },
           el('div', {}, el('label', { text: 'Household name:' }), name),
-          el('div', {}, el('label', { text: 'Final word (shown in their vault):' }), word)),
+          el('div', {}, el('label', { text: 'Final word (HQ only — not shown to players; their photo strips spell it):' }), word)),
         el('label', { style: 'display:flex;gap:10px;align-items:center' }, gentle, 'Gentle mode (larger text, gentler hints)'),
         el('p', { class: 'small', text: 'Their link:' }),
         el('div', { class: 'linkbox', text: playLink(code) }),
@@ -208,7 +209,7 @@ function field(spec, value) {
     input = el('input', { type: 'text', id, value: value || '' });
     get = () => input.value.trim();
   }
-  return { node: el('div', {}, el('label', { for: id, text: spec.label }), input, spec.help ? el('p', { class: 'help', text: spec.help }) : null), get };
+  return { node: el('div', {}, el('label', { for: id, text: spec.label }), input, spec.help ? el('p', { class: 'help', text: spec.help }) : null), get, input };
 }
 
 async function saveDay(n, data, { letter, message, answer, answerHash }) {
@@ -233,10 +234,11 @@ function dayForm(n) {
   const hasHash = !!(store.answers[n] && store.answers[n].hash);
   const fields = [...COMMON, ...EXTRA[type]].map((spec) => ({ spec, ...field(spec, d[spec.k]) }));
   const letter = el('input', { type: 'text', value: r.letter || '', maxlength: 12, style: 'text-transform:uppercase' });
-  const message = type === 'safe' ? el('input', { type: 'text', value: r.message ?? 'NORTH is the edge with the notch.' }) : null;
+  const message = type === 'safe' ? el('input', { type: 'text', value: r.message ?? 'Three walls. One prize. Patience, Agent.' }) : null;
   const answer = type !== 'physical' ? el('input', { type: 'text', autocomplete: 'off' }) : null;
   const msg = el('p', { class: 'feedback' });
   const status = el('span', { class: 'small' });
+  const encryptHelper = type === 'vigenere' ? vigenereHelper(fields.find((f) => f.spec.k === 'ciphertext').input, answer) : null;
   const drawStatus = () => {
     const ok = !!(store.days[n] && (store.answers[n] || {}).hash && (store.reveals[n] || {}).letter);
     status.className = 'small ' + (ok ? 'ok' : 'bad');
@@ -266,10 +268,36 @@ function dayForm(n) {
       answer ? el('div', {},
         el('label', { text: 'Answer (plain text — hashed before saving):' }), answer,
         el('p', { class: 'help', text: `${ANSWER_HELP[type]} ${hasHash ? 'An answer is already set; leave blank to keep it.' : 'No answer set yet.'}` })) : null),
+    encryptHelper,
     message ? el('div', {}, el('label', { text: 'Message shown when the safe opens:' }), message) : null,
     el('div', { class: 'toolbar' },
       el('button', { class: 'btn btn-primary', type: 'button', text: `Save Day ${n}`, onclick: save }),
       el('a', { class: 'btn btn-small', href: `../play/day.html?d=${n}`, target: '_blank', text: 'Preview' })),
+    msg);
+}
+
+// Day 6: encrypt a plaintext with a key, check it decodes back, and fill in the
+// ciphertext + answer. The key itself is never saved anywhere.
+function vigenereHelper(cipherInput, answerInput) {
+  const plain = el('textarea', { 'aria-label': 'Plaintext', style: 'min-height:60px' });
+  const key = el('input', { type: 'text', autocomplete: 'off', 'aria-label': 'Key', style: 'text-transform:uppercase' });
+  const msg = el('p', { class: 'feedback' });
+  const run = () => {
+    const p = plain.value.trim().toUpperCase();
+    const k = key.value.trim().toUpperCase();
+    if (!p || !/[A-Z]/.test(k)) { flash(msg, 'Enter both a plaintext and a key.', false); return; }
+    const c = vigenereEncode(p, k);
+    if (vigenereDecode(c, k) !== p) { flash(msg, 'Round-trip check failed — nothing filled in.', false); return; }
+    cipherInput.value = c;
+    answerInput.value = p;
+    key.value = '';
+    flash(msg, 'Encrypted and verified (decrypting with the key gives the plaintext back). Press "Save Day 6" to store the ciphertext and answer hash.');
+  };
+  return el('details', {},
+    el('summary', { class: 'head', text: 'Encrypt helper (fills ciphertext + answer; key is not saved)' }),
+    el('label', { text: 'Plaintext:' }), plain,
+    el('label', { text: 'Key:' }), key,
+    el('div', { class: 'toolbar' }, el('button', { class: 'btn btn-small', type: 'button', text: 'Encrypt & verify', onclick: run })),
     msg);
 }
 

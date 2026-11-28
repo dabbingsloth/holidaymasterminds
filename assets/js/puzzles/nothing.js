@@ -23,7 +23,6 @@ export default function nothing(ctx) {
 
   const voidArea = el('div', { class: 'void' },
     el('p', { class: 'head', text: 'Five fragments of intel have been hidden within this dossier.' }),
-    ctx.gentle ? el('p', { class: 'muted', text: 'Try selecting everything.' }) : null,
     // 2) white-on-white text — revealed by Select All
     el('p', { class: 'ghost', text: frag(1) }),
     // 3) alt text of a small off-center image

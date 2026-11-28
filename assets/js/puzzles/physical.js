@@ -1,5 +1,5 @@
-import { db, doc, getDoc, onSnapshot } from '../fb.js';
-import { el, pad2, errCode } from '../common.js';
+import { db, doc, onSnapshot } from '../fb.js';
+import { el } from '../common.js';
 import { answerBox } from '../ui.js';
 
 export default function physical(ctx) {
@@ -26,7 +26,7 @@ function vault(ctx) {
   const meetup = (S.sched && S.sched.meetup) || 'the appointed day';
 
   if (!S.h) {
-    box.append(el('h2', { text: 'THE VAULT' }), el('p', { class: 'muted', text: 'Preview: open this page from a household (dashboard → Preview) to see its final word.' }));
+    box.append(el('h2', { text: 'THE VAULT' }), el('p', { class: 'muted', text: 'Preview: open this page from a household (dashboard → Preview) to see the final message.' }));
     return;
   }
 
@@ -42,19 +42,12 @@ function vault(ctx) {
         el('p', { text: `${done} of 11 missions complete. Solve Days 1–11 to open the vault.` }));
       return;
     }
-    try {
-      const f = await getDoc(doc(db, 'finals', S.h));
-      const word = f.exists() ? f.data().word : '';
-      shown = true;
-      box.replaceChildren(
-        el('h2', { text: 'THE VAULT IS OPEN' }),
-        el('p', { text: 'Your household\'s word:' }),
-        el('div', { class: 'word', text: word || '(HQ has not set it yet)' }),
-        el('p', { class: 'head', text: `Three households. Three words. One password. Bring this to HQ on ${meetup}.` }),
-        el('p', {}, el('span', { class: 'stamp big thump', text: 'Mastermind' })));
-    } catch (e) {
-      box.replaceChildren(el('h2', { text: 'THE VAULT' }), el('p', { text: errCode(e) === 'permission-denied' ? 'The vault is still sealed.' : 'Could not reach HQ. Reload to try again.' }));
-    }
+    // The final word comes from the household's photo strips, so it is never shown here.
+    shown = true;
+    box.replaceChildren(
+      el('h2', { text: 'THE VAULT IS OPEN' }),
+      el('p', { class: 'head', text: `Three households. Three photos. Three words. One password. Bring your photo and your word to HQ on ${meetup} — the Masterminds are holding the gifts.` }),
+      el('p', {}, el('span', { class: 'stamp big thump', text: 'Mastermind' })));
   }
 
   onSnapshot(doc(db, 'progress', S.h), (snap) => update((snap.exists() && snap.data().solved) || {}), () => {});

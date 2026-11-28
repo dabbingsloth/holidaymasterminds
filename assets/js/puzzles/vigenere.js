@@ -12,6 +12,18 @@ export function vigenereDecode(text, key) {
   });
 }
 
+/** Inverse of vigenereDecode: vigenereDecode(vigenereEncode(t, k), k) === t. */
+export function vigenereEncode(text, key) {
+  const k = String(key || '').toUpperCase().replace(/[^A-Z]/g, '');
+  if (!k) return text;
+  let j = 0;
+  return String(text).replace(/[A-Za-z]/g, (ch) => {
+    const base = ch <= 'Z' ? 65 : 97;
+    const shift = k.charCodeAt(j++ % k.length) - 65;
+    return String.fromCharCode(((ch.charCodeAt(0) - base + shift) % 26) + base);
+  });
+}
+
 export default function vigenere(ctx) {
   const cipher = ctx.day.ciphertext || '';
   const keyIn = el('input', { type: 'text', id: 'vkey', autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false' });
