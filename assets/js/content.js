@@ -1,16 +1,17 @@
 // Mastermind content loader: schedule, households, puzzle content, JSON backup/import.
 // Everything is written straight to Firestore — nothing here ends up in the repo.
 //
-// Firestore paths (read on load, written on save):
+// Firestore paths (read on load and kept live; written on save):
 //   1 · Schedule    config/schedule                      { start, meetup, unlock{1..12} }
 //   2 · Households  households/{code}                    { name, gentle, early[], createdAt }
 //                   finals/{code}                        { word }
 //                   progress/{code}  (created once only) { solved, lastSolved, lastActive }
 //   3 · 12 days     days/{n}                             { title, brief, hint, gentleHint, …type fields, type }
 //                   reveals/{n}                          { letter, message }
-//                   answers/{n}                          { hash }   (never plain text)
+//                   answers/{n}                          { hash }   what players are checked against
+//                   answerText/{n}                       { text }   admin-only readable copy, shown in the form
 //   4 · Backup      all of the above
-import { db, auth, doc, collection, getDoc, getDocs, getDocFromServer, setDoc, writeBatch, Timestamp, serverTimestamp } from './fb.js';
+import { db, auth, doc, collection, getDocFromServer, onSnapshot, setDoc, writeBatch, Timestamp, serverTimestamp } from './fb.js';
 import { el, pad2, fmtPT, normalize, sha256Hex, unlockTimes, todayPT, TYPES, errCode } from './common.js';
 import { requireAdmin } from './admin-auth.js';
 import { vigenereEncode, vigenereDecode } from './puzzles/vigenere.js';
@@ -45,39 +46,101 @@ const EXTRA = {
 const ANSWER_HELP = {
   login: 'The passphrase.',
   nothing: 'The word the five fragments make.',
-  vigenere: 'The full DECODED phrase (spaces/punctuation are ignored).',
+  vigenere: 'The full DECODED phrase (spaces/punctuation are ignored when checking).',
   safe: 'The 6-digit code.',
   audio: 'What they should type after listening.',
   map: 'The word the trail spells.',
 };
+const SAFE_DEFAULT = 'Three walls. One prize. Patience, Agent.';
 
-// ---------------- loading ----------------
+// ---------------- sources (initial load + live updates) ----------------
 const SOURCES = {
-  schedule: { path: 'config/schedule', read: () => getDoc(doc(db, 'config', 'schedule')) },
-  households: { path: 'households/*', read: () => getDocs(collection(db, 'households')) },
-  finals: { path: 'finals/*', read: () => getDocs(collection(db, 'finals')) },
-  days: { path: 'days/*', read: () => getDocs(collection(db, 'days')) },
-  reveals: { path: 'reveals/*', read: () => getDocs(collection(db, 'reveals')) },
-  answers: { path: 'answers/*', read: () => getDocs(collection(db, 'answers')) },
+  schedule: { path: 'config/schedule', ref: () => doc(db, 'config', 'schedule'), single: true },
+  households: { path: 'households/*', ref: () => collection(db, 'households') },
+  finals: { path: 'finals/*', ref: () => collection(db, 'finals') },
+  days: { path: 'days/*', ref: () => collection(db, 'days') },
+  reveals: { path: 'reveals/*', ref: () => collection(db, 'reveals') },
+  answers: { path: 'answers/*', ref: () => collection(db, 'answers') },
+  // Optional: if the rules for it aren't published yet, everything else still works.
+  answerText: { path: 'answerText/*', ref: () => collection(db, 'answerText'), optional: true },
 };
+const LOAD_TIMEOUT_MS = 15000;
 
-let store = { days: {}, reveals: {}, answers: {}, households: {}, finals: {}, schedule: null };
-let loadErr = {};
+const store = { schedule: null, households: {}, finals: {}, days: {}, reveals: {}, answers: {}, answerText: {} };
+const loadErr = {}; // source key -> error (initial load failed or listener died)
 let loadedAt = 0;
+const blockingErrs = (keys = Object.keys(SOURCES)) => keys.filter((k) => loadErr[k] && !SOURCES[k].optional);
 
-async function loadAll() {
-  const keys = Object.keys(SOURCES);
-  const results = await Promise.allSettled(keys.map((k) => SOURCES[k].read()));
-  const next = { days: {}, reveals: {}, answers: {}, households: {}, finals: {}, schedule: null };
-  loadErr = {};
-  results.forEach((r, i) => {
-    const k = keys[i];
-    if (r.status === 'rejected') { loadErr[k] = r.reason; console.error(`Load ${SOURCES[k].path} failed`, r.reason); return; }
-    if (k === 'schedule') next.schedule = r.value.exists() ? r.value.data() : null;
-    else r.value.forEach((x) => { next[k][x.id] = x.data(); });
+const unpack = (k, snap) => (SOURCES[k].single
+  ? (snap.exists() ? snap.data() : null)
+  : Object.fromEntries(snap.docs.map((d) => [d.id, d.data()])));
+
+// Key-order-independent comparison (Firestore returns map keys sorted).
+const stable = (v) => (Array.isArray(v) ? `[${v.map(stable).join(',')}]`
+  : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(',')}}`
+    : JSON.stringify(v));
+
+/** Which doc IDs changed between two versions of a source ('*' for the single schedule doc). */
+function changedIds(k, before, after) {
+  if (SOURCES[k].single) return stable(before) === stable(after) ? [] : ['*'];
+  const ids = new Set([...Object.keys(before || {}), ...Object.keys(after || {})]);
+  return [...ids].filter((id) => stable((before || {})[id]) !== stable((after || {})[id]));
+}
+
+/**
+ * Subscribe to every source. Resolves once each one has delivered a server
+ * snapshot (or failed / timed out). After that, changes made anywhere — e.g.
+ * Mila saving from her laptop — flow into the open page.
+ */
+function startSources() {
+  return new Promise((resolve) => {
+    const pending = new Set(Object.keys(SOURCES));
+    const settle = (k) => { if (pending.delete(k) && !pending.size) { loadedAt = Date.now(); resolve(); } };
+    setTimeout(() => {
+      for (const k of [...pending]) {
+        loadErr[k] = Object.assign(new Error('Timed out waiting for Firestore.'), { code: 'deadline-exceeded' });
+        settle(k);
+      }
+    }, LOAD_TIMEOUT_MS);
+    for (const k of Object.keys(SOURCES)) {
+      onSnapshot(SOURCES[k].ref(), (snap) => {
+        // Never show cached or not-yet-confirmed data: an empty cache would look like "nothing saved".
+        if (snap.metadata.fromCache || snap.metadata.hasPendingWrites) return;
+        const next = unpack(k, snap);
+        const recovered = !!loadErr[k];
+        delete loadErr[k];
+        if (pending.has(k)) { store[k] = next; settle(k); return; }
+        const ids = changedIds(k, store[k], next);
+        store[k] = next;
+        if (ids.length || recovered) onSourceChange(k, ids, recovered);
+      }, (e) => {
+        console.error(`Listening to ${SOURCES[k].path} failed`, e);
+        loadErr[k] = e;
+        if (pending.has(k)) settle(k);
+        else onSourceChange(k, [], true);
+      });
+    }
   });
-  store = next;
-  loadedAt = Date.now();
+}
+
+// Views register here so live changes can redraw them (or warn if you're mid-edit).
+const views = [];
+let drawBanner = () => {};
+function onSourceChange(k, ids, statusChanged) {
+  drawBanner();
+  for (const v of views) {
+    if (!v.deps.includes(k)) continue;
+    if (!statusChanged && !v.affected(ids)) continue;
+    if (v.saving) continue; // our own save — the view redraws itself when it finishes
+    if (v.isDirty()) {
+      v.stale.replaceChildren(el('div', { class: 'notice', style: 'text-align:left;border-color:var(--red)' },
+        el('p', { class: 'bad', text: `⚠ This was just changed in Firestore (${SOURCES[k].path}) — probably from another browser — while you have unsaved edits here.` }),
+        el('p', { class: 'small', text: 'Save to overwrite it with what you see here, or reload to see the new version (your unsaved edits here would be lost).' }),
+        el('button', { class: 'btn btn-small', type: 'button', text: 'Discard my edits & show the latest', onclick: () => v.draw() })));
+    } else {
+      v.draw();
+    }
+  }
 }
 
 // ---------------- errors, verification, status ----------------
@@ -90,11 +153,6 @@ function describeError(e) {
   if (c === 'unavailable' || c === 'deadline-exceeded') return `Could not reach Firestore (${c}). Check your internet connection and try again.`;
   return (c ? `[${c}] ` : '') + ((e && e.message) || String(e));
 }
-
-// Key-order-independent comparison (Firestore returns map keys sorted).
-const stable = (v) => (Array.isArray(v) ? `[${v.map(stable).join(',')}]`
-  : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(',')}}`
-    : JSON.stringify(v));
 
 /** Re-read each doc from the server and confirm the written fields landed. Returns the server data. */
 async function verify(checks) {
@@ -113,21 +171,33 @@ const clock = () => new Date().toLocaleTimeString([], { hour: 'numeric', minute:
 const flash = (node, text, ok = true) => { node.className = 'feedback ' + (ok ? 'ok' : 'denied'); node.setAttribute('role', 'status'); node.textContent = text; };
 const savedText = (what, paths) => `✔ ${what} saved at ${clock()} — read back from Firestore and confirmed (${paths.join(', ')}).`;
 
-/** Runs a save with a busy button and a clear Saved / error message. */
-async function runSave(btn, msg, fn) {
+/** Runs a save with a busy button and a clear Saved / error message; redraws the view from Firestore after. */
+async function runSave(btn, msg, fn, view) {
   const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = 'Saving…';
   msg.className = 'feedback';
   msg.textContent = 'Saving to Firestore…';
-  try { flash(msg, await fn()); return true; }
-  catch (e) { console.error(e); flash(msg, 'NOT SAVED. ' + describeError(e), false); return false; }
-  finally { btn.disabled = false; btn.textContent = label; }
+  if (view) view.saving = true;
+  try {
+    const text = await fn();
+    if (view) view.draw(); // show exactly what Firestore now holds
+    flash(msg, text);
+    return true;
+  } catch (e) {
+    console.error(e);
+    flash(msg, 'NOT SAVED. ' + describeError(e), false);
+    return false;
+  } finally {
+    if (view) view.saving = false;
+    btn.disabled = false;
+    btn.textContent = label;
+  }
 }
 
 /** Per-section line: which paths it uses, or why it could not load (and saving is then blocked). */
 function sourceStatus(keys, paths) {
-  const failed = keys.filter((k) => loadErr[k]);
+  const failed = blockingErrs(keys);
   if (!failed.length) return { ok: true, node: el('p', { class: 'help', text: `Reads & writes: ${paths}` }) };
   return {
     ok: false,
@@ -142,32 +212,44 @@ const dirty = new Set();
 window.addEventListener('beforeunload', (e) => { if (dirty.size) { e.preventDefault(); e.returnValue = ''; } });
 function dirtyTracker(key) {
   const badge = el('span', { class: 'small bad' });
-  const set = (on) => { if (on) dirty.add(key); else dirty.delete(key); badge.textContent = on ? '● unsaved changes' : ''; };
+  const set = (on) => { if (on) dirty.add(key); else dirty.delete(key); badge.textContent = on ? ' ● unsaved changes' : ''; };
   return {
     badge,
     watch: (node) => { node.addEventListener('input', () => set(true)); node.addEventListener('change', () => set(true)); },
     clear: () => set(false),
+    isDirty: () => dirty.has(key),
   };
 }
 
-function loadBanner() {
+function bannerContent() {
   const s = store;
   const ok = (k, text) => (loadErr[k] ? `✗ ${SOURCES[k].path} failed` : text);
-  const dayCount = Object.keys(s.days).length;
   const parts = [
     ok('schedule', s.schedule ? `schedule set (Day 1 = ${s.schedule.start || '—'})` : 'no schedule saved yet'),
     ok('households', `${Object.keys(s.households).length} household(s)`),
     ok('finals', `${Object.keys(s.finals).length} final word doc(s)`),
-    ok('days', `${dayCount}/12 day(s)`),
+    ok('days', `${Object.keys(s.days).length}/12 day(s)`),
     ok('reveals', `${Object.keys(s.reveals).length} reveal(s)`),
     ok('answers', `${Object.keys(s.answers).length} answer hash(es)`),
+    ok('answerText', `${Object.keys(s.answerText).length} visible answer(s)`),
   ];
-  const anyErr = Object.keys(loadErr).length > 0;
-  return el('div', { class: 'notice', style: `text-align:left;${anyErr ? 'border-color:var(--red)' : ''}` },
-    el('p', { class: anyErr ? 'bad' : 'ok', text: `${anyErr ? '⚠ Some content could not be loaded.' : '✔ Loaded current values from Firestore'} (${fmtPT(loadedAt, { hour: 'numeric', minute: '2-digit', second: '2-digit' })} PT)` }),
+  const anyErr = blockingErrs().length > 0;
+  return [
+    el('p', { class: anyErr ? 'bad' : 'ok', text: `${anyErr ? '⚠ Some content could not be loaded.' : '✔ Showing current values from Firestore — live: changes saved anywhere appear here automatically'} (loaded ${fmtPT(loadedAt, { hour: 'numeric', minute: '2-digit', second: '2-digit' })} PT)` }),
     el('p', { class: 'small', text: parts.join(' · ') }),
+    loadErr.answerText ? el('p', { class: 'small bad', text: `Answers can't be shown yet: ${describeError(loadErr.answerText)} Publish the current firestore.rules (it adds answerText/{n}). Until then, answers still save as hashes and play works normally.` }) : null,
     el('p', { class: 'small muted', text: `Signed in as ${auth.currentUser ? `${auth.currentUser.email} (UID ${auth.currentUser.uid})` : '—'}` }),
-    el('div', { class: 'toolbar' }, el('button', { class: 'btn btn-small', type: 'button', text: 'Reload from Firestore', onclick: () => location.reload() })));
+    el('div', { class: 'toolbar' }, el('button', { class: 'btn btn-small', type: 'button', text: 'Reload from Firestore', onclick: () => location.reload() })),
+  ];
+}
+function loadBanner() {
+  const box = el('div', { class: 'notice', style: 'text-align:left' });
+  drawBanner = () => {
+    box.style.borderColor = blockingErrs().length ? 'var(--red)' : '';
+    box.replaceChildren(...bannerContent().filter(Boolean));
+  };
+  drawBanner();
+  return box;
 }
 
 function randomCode() {
@@ -188,44 +270,53 @@ async function saveSchedule(start, meetup) {
 }
 
 function scheduleSection() {
-  const s = store.schedule || {};
-  const src = sourceStatus(['schedule'], 'config/schedule');
+  const wrap = el('section', {});
   const track = dirtyTracker('schedule');
-  const start = el('input', { type: 'date', id: 'start', value: s.start || '' });
-  const meetup = el('input', { type: 'text', id: 'meetup', value: s.meetup || '' });
-  const list = el('ol', { class: 'small' });
   const msg = el('p', { class: 'feedback', role: 'status' });
-  const drawList = () => {
-    list.replaceChildren();
-    if (!start.value) return;
-    const t = unlockTimes(start.value);
-    for (let n = 1; n <= 12; n++) list.append(el('li', { text: `Day ${n}: ${fmtPT(t[n])} PT` }));
+  const stale = el('div');
+  const view = { deps: ['schedule'], affected: () => true, isDirty: track.isDirty, stale, saving: false, draw: null };
+  view.draw = () => {
+    const s = store.schedule || {};
+    const src = sourceStatus(['schedule'], 'config/schedule');
+    const start = el('input', { type: 'date', id: 'start', value: s.start || '' });
+    const meetup = el('input', { type: 'text', id: 'meetup', value: s.meetup || '' });
+    const list = el('ol', { class: 'small' });
+    const drawList = () => {
+      list.replaceChildren();
+      if (!start.value) return;
+      const t = unlockTimes(start.value);
+      for (let n = 1; n <= 12; n++) list.append(el('li', { text: `Day ${n}: ${fmtPT(t[n])} PT` }));
+    };
+    start.addEventListener('input', drawList);
+    track.watch(start); track.watch(meetup);
+    track.clear();
+    stale.replaceChildren();
+    drawList();
+    const save = (btn, startVal) => {
+      if (!startVal) { flash(msg, 'Pick a start date.', false); return; }
+      runSave(btn, msg, async () => {
+        await saveSchedule(startVal, meetup.value.trim());
+        return savedText('Schedule', ['config/schedule']);
+      }, view);
+    };
+    const btn = (text, cls, getStart) => el('button', { class: cls, type: 'button', text, disabled: !src.ok, onclick: (e) => save(e.currentTarget, getStart()) });
+    wrap.replaceChildren(...[
+      el('h2', {}, '1 · Schedule ', track.badge),
+      src.node,
+      stale,
+      s.start || !src.ok ? null : el('p', { class: 'small bad', text: 'No schedule saved in Firestore yet.' }),
+      el('div', { class: 'grid2' },
+        el('div', {}, el('label', { for: 'start', text: 'Day 1 date (unlocks at midnight Pacific):' }), start),
+        el('div', {}, el('label', { for: 'meetup', text: 'Meetup date (shown in the Day 12 final message, e.g. "Christmas Day, Dec 25"):' }), meetup)),
+      el('div', { class: 'toolbar' },
+        btn('Save schedule', 'btn btn-primary', () => start.value),
+        btn('TEST: start today', 'btn btn-small', () => todayPT(0)),
+        btn('TEST: open all 12 days', 'btn btn-small', () => todayPT(-11))),
+      msg, list].filter(Boolean));
   };
-  start.addEventListener('input', drawList);
-  track.watch(start); track.watch(meetup);
-  drawList();
-  const save = (btn, startVal) => {
-    if (!startVal) { flash(msg, 'Pick a start date.', false); return; }
-    runSave(btn, msg, async () => {
-      await saveSchedule(startVal, meetup.value.trim());
-      start.value = store.schedule.start; meetup.value = store.schedule.meetup || '';
-      drawList(); track.clear();
-      return savedText('Schedule', ['config/schedule']);
-    });
-  };
-  const btn = (text, cls, getStart) => el('button', { class: cls, type: 'button', text, disabled: !src.ok, onclick: (e) => save(e.currentTarget, getStart()) });
-  return el('section', {},
-    el('h2', {}, '1 · Schedule ', track.badge),
-    src.node,
-    s.start || !src.ok ? null : el('p', { class: 'small bad', text: 'No schedule saved in Firestore yet.' }),
-    el('div', { class: 'grid2' },
-      el('div', {}, el('label', { for: 'start', text: 'Day 1 date (unlocks at midnight Pacific):' }), start),
-      el('div', {}, el('label', { for: 'meetup', text: 'Meetup date (shown in the Day 12 final message, e.g. "Christmas Day, Dec 25"):' }), meetup)),
-    el('div', { class: 'toolbar' },
-      btn('Save schedule', 'btn btn-primary', () => start.value),
-      btn('TEST: start today', 'btn btn-small', () => todayPT(0)),
-      btn('TEST: open all 12 days', 'btn btn-small', () => todayPT(-11))),
-    msg, list);
+  views.push(view);
+  view.draw();
+  return wrap;
 }
 
 // ---------------- households ----------------
@@ -261,9 +352,16 @@ async function saveHousehold(code, name, gentle, word) {
 
 function householdsSection() {
   const wrap = el('section', {});
-  const src = sourceStatus(['households', 'finals'], 'households/{code}, finals/{code} (new households also create progress/{code})');
   const msg = el('p', { class: 'feedback', role: 'status' }); // survives redraws
-  const draw = () => {
+  const stale = el('div');
+  const view = {
+    deps: ['households', 'finals'], affected: () => true, stale, saving: false, draw: null,
+    isDirty: () => [...dirty].some((k) => k.startsWith('hh-')),
+  };
+  view.draw = () => {
+    [...dirty].filter((k) => k.startsWith('hh-')).forEach((k) => dirty.delete(k));
+    stale.replaceChildren();
+    const src = sourceStatus(['households', 'finals'], 'households/{code}, finals/{code} (new households also create progress/{code})');
     const codes = Object.keys(store.households).sort((a, b) => (store.households[a].createdAt?.toMillis?.() || 0) - (store.households[b].createdAt?.toMillis?.() || 0));
     const rows = codes.map((code) => {
       const hh = store.households[code];
@@ -272,29 +370,28 @@ function householdsSection() {
       const gentle = el('input', { type: 'checkbox', checked: hh.gentle ? true : null, style: 'width:24px;height:24px' });
       const word = el('input', { type: 'text', value: (store.finals[code] || {}).word || '' });
       [name, gentle, word].forEach(track.watch);
-      const msg = el('p', { class: 'feedback', role: 'status' });
+      const rowMsg = el('p', { class: 'feedback', role: 'status' });
       const save = (e) => runSave(e.currentTarget, msg, async () => {
-        await saveHousehold(code, name.value.trim(), gentle.checked, word.value);
-        name.value = store.households[code].name || '';
-        word.value = store.finals[code].word || '';
-        track.clear();
-        return savedText(`"${name.value}"`, [`households/${code.slice(0, 6)}…`, `finals/${code.slice(0, 6)}…`]);
-      });
+        const n = name.value.trim();
+        await saveHousehold(code, n, gentle.checked, word.value);
+        return savedText(`"${n}"`, [`households/${code.slice(0, 6)}…`, `finals/${code.slice(0, 6)}…`]);
+      }, view);
       return el('div', { class: 'hh-card', style: 'margin:12px 0' },
         track.badge,
         el('div', { class: 'grid2' },
           el('div', {}, el('label', { text: 'Household name:' }), name),
           el('div', {}, el('label', { text: 'Final word (HQ only — not shown to players; their photo strips spell it):' }), word)),
         el('label', { style: 'display:flex;gap:10px;align-items:center' }, gentle, 'Gentle mode (larger text, gentler hints)'),
+        store.finals[code] ? null : el('p', { class: 'small bad', text: `No finals/${code.slice(0, 6)}… doc yet — Save to create it.` }),
         el('p', { class: 'small', text: 'Their link:' }),
         el('div', { class: 'linkbox', text: playLink(code) }),
         el('div', { class: 'toolbar' },
           el('button', { class: 'btn btn-small btn-primary', type: 'button', text: 'Save', disabled: !src.ok, onclick: save }),
           el('button', {
             class: 'btn btn-small', type: 'button', text: 'Copy link',
-            onclick: () => navigator.clipboard.writeText(playLink(code)).then(() => flash(msg, 'Link copied.'), () => flash(msg, 'Could not copy — select the link above and copy it by hand.', false)),
+            onclick: () => navigator.clipboard.writeText(playLink(code)).then(() => flash(rowMsg, 'Link copied.'), () => flash(rowMsg, 'Could not copy — select the link above and copy it by hand.', false)),
           })),
-        msg);
+        rowMsg);
     });
 
     const newName = el('input', { type: 'text', id: 'newname' });
@@ -302,15 +399,15 @@ function householdsSection() {
     wrap.replaceChildren(...[
       el('h2', { text: '2 · Households' }),
       src.node,
+      stale,
       el('p', { class: 'help', text: 'Each household gets a secret random link. Anyone with the link joins that household — share each link only with that household.' }),
       src.ok && codes.length === 0 ? el('div', { class: 'toolbar' },
         el('button', {
           class: 'btn btn-primary', type: 'button', text: 'Create the 3 households',
           onclick: (e) => runSave(e.currentTarget, msg, async () => {
             for (const d of DEFAULT_HOUSEHOLDS) await createHousehold(d.name, d.gentle);
-            draw();
             return savedText('3 households', ['households/*', 'finals/*', 'progress/*']);
-          }).then((ok) => { if (!ok) draw(); }),
+          }, view),
         })) : null,
       ...rows,
       src.ok ? el('details', {}, el('summary', { class: 'head', text: '+ Add another household' }),
@@ -319,17 +416,17 @@ function householdsSection() {
         el('button', {
           class: 'btn btn-small', type: 'button', text: 'Create', onclick: (e) => {
             if (!newName.value.trim()) { flash(msg, 'Type a household name first.', false); return; }
+            const n = newName.value.trim();
             runSave(e.currentTarget, msg, async () => {
-              const n = newName.value.trim();
               await createHousehold(n, newGentle.checked);
-              draw();
               return savedText(`Household "${n}"`, ['households/*', 'finals/*', 'progress/*']);
-            });
+            }, view);
           },
         })) : null,
       msg].filter(Boolean)); // replaceChildren would print null as text
   };
-  draw();
+  views.push(view);
+  view.draw();
   return wrap;
 }
 
@@ -362,99 +459,147 @@ function field(spec, value) {
   return { node: el('div', {}, el('label', { for: id, text: spec.label }), input, spec.help ? el('p', { class: 'help', text: spec.help }) : null), get, input };
 }
 
+/**
+ * Writes days/{n}, reveals/{n}, answers/{n} (+ answerText/{n} when a typed answer is given),
+ * reads them back, and returns the paths written plus any note for the Saved message.
+ */
 async function saveDay(n, data, { letter, message, answer, answerHash }) {
   const type = TYPES[n];
   const key = String(n);
   const dayDoc = { ...data, type };
   const revealDoc = { letter: normalize(letter), message: message || '' };
   const b = writeBatch(db);
-  b.set(doc(db, 'days', key), dayDoc);
-  b.set(doc(db, 'reveals', key), revealDoc);
-  let hash = answerHash || '';
+  b.set(doc(db, 'days', key), dayDoc, { merge: true }); // keep any fields this form doesn't know about
+  b.set(doc(db, 'reveals', key), revealDoc, { merge: true });
+
+  const plain = type !== 'physical' && answer && normalize(answer) ? String(answer).trim() : '';
+  let hash = '';
   if (type === 'physical') hash = normalize(letter) ? await sha256Hex(normalize(letter)) : '';
-  else if (answer && normalize(answer)) hash = await sha256Hex(normalize(answer));
+  else if (plain) hash = await sha256Hex(normalize(plain));
+  else if (answerHash) hash = answerHash;
   if (hash) b.set(doc(db, 'answers', key), { hash });
+
+  const textReadable = !loadErr.answerText;
+  let note = '';
+  const textDoc = plain ? { text: plain } : null;
+  if (textDoc && textReadable) b.set(doc(db, 'answerText', key), textDoc);
+  else if (textDoc) note = ' The answer hash was saved, but its visible copy (answerText) was not — publish the current firestore.rules first.';
+  // An imported hash-only answer replaces the old one: drop a visible copy that no longer matches.
+  const oldText = (store.answerText[key] || {}).text;
+  const dropText = !plain && !!answerHash && !!oldText && textReadable && await sha256Hex(normalize(oldText)) !== answerHash;
+  if (dropText) b.delete(doc(db, 'answerText', key));
   await b.commit();
+
   const checks = [
-    { ref: doc(db, 'days', key), expected: dayDoc },
-    { ref: doc(db, 'reveals', key), expected: revealDoc },
+    { ref: doc(db, 'days', key), expected: dayDoc, slot: 'days' },
+    { ref: doc(db, 'reveals', key), expected: revealDoc, slot: 'reveals' },
   ];
-  if (hash) checks.push({ ref: doc(db, 'answers', key), expected: { hash } });
-  const [d, r, a] = await verify(checks);
-  store.days[key] = d;
-  store.reveals[key] = r;
-  if (a) store.answers[key] = a;
-  return checks.map((c) => c.ref.path);
+  if (hash) checks.push({ ref: doc(db, 'answers', key), expected: { hash }, slot: 'answers' });
+  if (textDoc && textReadable) checks.push({ ref: doc(db, 'answerText', key), expected: textDoc, slot: 'answerText' });
+  const results = await verify(checks);
+  checks.forEach((c, i) => { store[c.slot][key] = results[i]; });
+  if (dropText) delete store.answerText[key];
+  return { paths: checks.map((c) => c.ref.path).concat(dropText ? [`answerText/${key} (removed — it no longer matched)`] : []), note };
 }
 
-function dayForm(n, srcOk) {
+function dayView(n) {
+  const key = String(n);
   const type = TYPES[n];
-  const d = store.days[n] || {};
-  const r = store.reveals[n] || {};
+  const slot = el('div');
+  const msg = el('p', { class: 'feedback', role: 'status' }); // survives redraws
+  const stale = el('div');
   const track = dirtyTracker('day-' + n);
-  const fields = [...COMMON, ...EXTRA[type]].map((spec) => ({ spec, ...field(spec, d[spec.k]) }));
-  const letter = el('input', { type: 'text', value: r.letter || '', maxlength: 12, style: 'text-transform:uppercase' });
-  const message = type === 'safe' ? el('input', { type: 'text', value: r.message ?? 'Three walls. One prize. Patience, Agent.' }) : null;
-  const answer = type !== 'physical' ? el('input', { type: 'text', autocomplete: 'off' }) : null;
-  const answerHelp = el('p', { class: 'help' });
-  const msg = el('p', { class: 'feedback', role: 'status' });
-  const status = el('span', { class: 'small' });
-  const titleTag = el('span', { class: 'muted small' });
-  const encryptHelper = type === 'vigenere' ? vigenereHelper(fields.find((f) => f.spec.k === 'ciphertext').input, answer) : null;
-  const drawStatus = () => {
-    const hasHash = !!(store.answers[n] || {}).hash;
-    const ok = !!(store.days[n] && hasHash && (store.reveals[n] || {}).letter);
-    status.className = 'small ' + (ok ? 'ok' : 'bad');
-    status.textContent = !store.days[n] ? '✗ nothing saved yet' : ok ? '✔ ready' : '✗ incomplete';
-    titleTag.textContent = (store.days[n] || {}).title ? `— ${store.days[n].title}` : '';
-    if (answer) {
-      answerHelp.className = 'help ' + (hasHash ? 'ok' : 'bad');
-      answerHelp.textContent = `${ANSWER_HELP[type]} ` + (hasHash
-        ? `✔ An answer is on file in answers/${n}. It is stored only as a hash, so it can never be shown here — leave this blank to keep it, or type a new one to replace it.`
-        : `✗ No answer on file yet (answers/${n}).`);
-    }
+  const view = {
+    deps: ['days', 'reveals', 'answers', 'answerText'], affected: (ids) => ids.includes(key),
+    isDirty: track.isDirty, stale, saving: false, draw: null,
   };
-  drawStatus();
 
-  const save = (e) => runSave(e.currentTarget, msg, async () => {
-    const data = {};
-    for (const f of fields) data[f.spec.k] = f.get();
-    if (!normalize(letter.value)) throw new Error('Code-piece letter is required.');
-    if (type === 'nothing' && data.fragments.some((x) => !x)) throw new Error('All 5 fragments are required.');
-    if (type === 'safe' && answer.value && !/^\d{6}$/.test(answer.value.trim())) throw new Error('Safe code must be exactly 6 digits.');
-    const paths = await saveDay(n, data, { letter: letter.value, message: message ? message.value : '', answer: answer ? answer.value : '' });
-    if (answer) answer.value = '';
-    letter.value = store.reveals[n].letter;
-    drawStatus();
+  view.draw = () => {
+    const wasOpen = slot.firstChild ? slot.firstChild.open : false;
     track.clear();
-    return savedText(`Day ${n}`, paths) + (type !== 'physical' && !(store.answers[n] || {}).hash ? ' (No answer set yet!)' : '');
-  });
+    stale.replaceChildren();
+    const srcOk = blockingErrs(['days', 'reveals', 'answers']).length === 0;
+    const d = store.days[key] || {};
+    const r = store.reveals[key];
+    const specs = [...COMMON, ...EXTRA[type]];
+    const fields = specs.map((spec) => ({ spec, ...field(spec, d[spec.k]) }));
+    const known = new Set([...specs.map((s) => s.k), 'type']);
+    const extras = Object.keys(d).filter((k) => !known.has(k));
+    const letter = el('input', { type: 'text', value: (r || {}).letter || '', maxlength: 12, style: 'text-transform:uppercase' });
+    const message = type === 'safe' ? el('input', { type: 'text', value: r ? (r.message || '') : SAFE_DEFAULT }) : null;
+    const storedText = (store.answerText[key] || {}).text || '';
+    const answer = type !== 'physical' ? el('input', { type: 'text', autocomplete: 'off', value: storedText }) : null;
+    const answerHelp = el('p', { class: 'help' });
+    const status = el('span', { class: 'small' });
+    const titleTag = el('span', { class: 'muted small' });
+    const encryptHelper = type === 'vigenere' ? vigenereHelper(fields.find((f) => f.spec.k === 'ciphertext').input, answer) : null;
 
-  const form = el('details', { class: 'dayform' },
-    el('summary', {}, `Day ${pad2(n)} · ${TYPE_LABEL[type]}`, titleTag, status, track.badge),
-    el('p', { class: 'help', text: `Reads & writes: days/${n}, reveals/${n}, answers/${n}` }),
-    ...fields.map((f) => f.node),
-    el('div', { class: 'grid2' },
-      el('div', {}, el('label', { text: type === 'physical' ? `Code-piece letter (also the answer they type for box #${n}):` : 'Code-piece letter revealed on solve:' }), letter),
-      answer ? el('div', {},
-        el('label', { text: 'Answer (plain text — hashed before saving):' }), answer, answerHelp) : null),
-    encryptHelper,
-    message ? el('div', {}, el('label', { text: 'Message shown when the safe opens:' }), message) : null,
-    el('div', { class: 'toolbar' },
-      el('button', { class: 'btn btn-primary', type: 'button', text: `Save Day ${n}`, disabled: !srcOk, onclick: save }),
-      el('a', { class: 'btn btn-small', href: `../play/day.html?d=${n}`, target: '_blank', text: 'Preview' })),
-    msg);
-  track.watch(form);
-  return form;
+    const hash = (store.answers[key] || {}).hash;
+    const ready = !!(store.days[key] && hash && (r || {}).letter);
+    status.className = 'small ' + (ready ? 'ok' : 'bad');
+    status.textContent = !store.days[key] ? ' ✗ nothing saved yet' : ready ? ' ✔ ready' : ' ✗ incomplete';
+    titleTag.textContent = d.title ? ` — ${d.title}` : '';
+    if (answer) {
+      const say = (ok, text) => { answerHelp.className = 'help ' + (ok ? 'ok' : 'bad'); answerHelp.textContent = `${ANSWER_HELP[type]} ${text}`; };
+      if (!hash) say(false, `✗ No answer on file yet (answers/${n}).`);
+      else if (loadErr.answerText) say(true, `✔ An answer is on file in answers/${n}, but it can't be shown until the current firestore.rules are published (answerText/${n}). Leave blank to keep it.`);
+      else if (!storedText) say(true, `✔ An answer is on file in answers/${n}, but only as a hash (it was saved before answers were kept visibly). Type it once more and save to make it show here. Leave blank to keep it.`);
+      else {
+        say(true, `Checking answerText/${n} against answers/${n}…`);
+        sha256Hex(normalize(storedText)).then((h) => (h === hash
+          ? say(true, `✔ Saved in answerText/${n} and matches the hash in answers/${n} (what players are checked against).`)
+          : say(false, `⚠ answerText/${n} does NOT match answers/${n} — players are checked against answers/${n}. Save this day to make them agree.`)));
+      }
+    }
+
+    const save = (e) => runSave(e.currentTarget, msg, async () => {
+      const data = {};
+      for (const f of fields) data[f.spec.k] = f.get();
+      if (!normalize(letter.value)) throw new Error('Code-piece letter is required.');
+      if (type === 'nothing' && data.fragments.some((x) => !x)) throw new Error('All 5 fragments are required.');
+      if (type === 'safe' && answer.value.trim() && !/^\d{6}$/.test(answer.value.trim())) throw new Error('Safe code must be exactly 6 digits.');
+      const { paths, note } = await saveDay(n, data, { letter: letter.value, message: message ? message.value : '', answer: answer ? answer.value : '' });
+      return savedText(`Day ${n}`, paths) + note + (type !== 'physical' && !(store.answers[key] || {}).hash ? ' (No answer set yet!)' : '');
+    }, view);
+
+    const form = el('details', { class: 'dayform' },
+      el('summary', {}, `Day ${pad2(n)} · ${TYPE_LABEL[type]}`, titleTag, status, track.badge),
+      el('p', { class: 'help', text: `Reads & writes: days/${n}, reveals/${n}, answers/${n}${type !== 'physical' ? `, answerText/${n}` : ''}` }),
+      stale,
+      d.type && d.type !== type ? el('p', { class: 'small bad', text: `days/${n} says type "${d.type}"; saving will set it to "${type}".` }) : null,
+      ...fields.map((f) => f.node),
+      extras.length ? el('p', { class: 'help', text: `Also in days/${n} but not editable here (kept when you save): ${extras.join(', ')}` }) : null,
+      el('div', { class: 'grid2' },
+        el('div', {}, el('label', { text: type === 'physical' ? `Code-piece letter (also the answer they type for box #${n}):` : 'Code-piece letter revealed on solve:' }), letter),
+        answer ? el('div', {},
+          el('label', { text: 'Answer (stored as a hash for players, plus a copy only you two can read):' }), answer, answerHelp) : null),
+      encryptHelper,
+      message ? el('div', {},
+        el('label', { text: 'Message shown when the safe opens:' }), message,
+        r ? null : el('p', { class: 'help bad', text: `✗ Not saved yet — this is the suggested text. Save Day ${n} to use it.` })) : null,
+      el('div', { class: 'toolbar' },
+        el('button', { class: 'btn btn-primary', type: 'button', text: `Save Day ${n}`, disabled: !srcOk, onclick: save }),
+        el('a', { class: 'btn btn-small', href: `../play/day.html?d=${n}`, target: '_blank', text: 'Preview' })),
+      msg);
+    if (wasOpen) form.open = true;
+    track.watch(form);
+    slot.replaceChildren(form);
+  };
+  views.push(view);
+  view.draw();
+  return slot;
 }
 
 function daysSection() {
-  const src = sourceStatus(['days', 'reveals', 'answers'], 'days/{n}, reveals/{n}, answers/{n} for n = 1…12');
+  const head = el('div');
+  const drawHead = () => head.replaceChildren(sourceStatus(['days', 'reveals', 'answers'], 'days/{n}, reveals/{n}, answers/{n}, answerText/{n} for n = 1…12').node);
+  views.push({ deps: ['days', 'reveals', 'answers'], affected: () => false, isDirty: () => false, stale: el('div'), saving: false, draw: drawHead });
+  drawHead();
   return el('section', {},
     el('h2', { text: '3 · The 12 days' }),
-    src.node,
+    head,
     el('p', { class: 'help', text: 'Each day has its own Save button — saving one day does not save the others.' }),
-    Array.from({ length: 12 }, (_, i) => dayForm(i + 1, src.ok)));
+    Array.from({ length: 12 }, (_, i) => dayView(i + 1)));
 }
 
 // Day 6: encrypt a plaintext with a key, check it decodes back, and fill in the
@@ -472,10 +617,12 @@ function vigenereHelper(cipherInput, answerInput) {
     cipherInput.value = c;
     answerInput.value = p;
     key.value = '';
-    flash(msg, 'Encrypted and verified (decrypting with the key gives the plaintext back). Not saved yet — press "Save Day 6" to store the ciphertext and answer hash.');
+    // Programmatic changes don't fire input events; mark the day as having unsaved changes.
+    cipherInput.dispatchEvent(new Event('input', { bubbles: true }));
+    flash(msg, 'Encrypted and verified (decrypting with the key gives the plaintext back). Not saved yet — press "Save Day 6" to store the ciphertext and answer.');
   };
   return el('details', {},
-    el('summary', { class: 'head', text: 'Encrypt helper (fills ciphertext + answer; key is not saved)' }),
+    el('summary', { class: 'head', text: 'Encrypt helper (fills ciphertext + answer; plaintext box and key are not saved)' }),
     el('label', { text: 'Plaintext:' }), plain,
     el('label', { text: 'Key:' }), key,
     el('div', { class: 'toolbar' }, el('button', { class: 'btn btn-small', type: 'button', text: 'Encrypt & verify', onclick: run })),
@@ -492,7 +639,14 @@ function exportJSON() {
   for (let n = 1; n <= 12; n++) {
     if (!store.days[n] && !store.reveals[n]) continue;
     const { type, ...rest } = store.days[n] || {};
-    out.days[n] = { ...rest, letter: (store.reveals[n] || {}).letter || '', message: (store.reveals[n] || {}).message || '', answerHash: (store.answers[n] || {}).hash || '' };
+    const text = (store.answerText[n] || {}).text;
+    out.days[n] = {
+      ...rest,
+      letter: (store.reveals[n] || {}).letter || '',
+      message: (store.reveals[n] || {}).message || '',
+      ...(text ? { answer: text } : {}),
+      answerHash: (store.answers[n] || {}).hash || '',
+    };
   }
   const blob = new Blob([JSON.stringify(out, null, 2)], { type: 'application/json' });
   const a = el('a', { href: URL.createObjectURL(blob), download: `masterminds-content-${todayPT()}.json` });
@@ -530,15 +684,19 @@ function backupSection() {
   const file = el('input', { type: 'file', accept: '.json,application/json' });
   file.addEventListener('change', async () => { if (file.files[0]) ta.value = await file.files[0].text(); });
   const msg = el('p', { class: 'feedback', role: 'status' });
-  const loadOk = Object.keys(loadErr).length === 0;
+  const blocked = () => {
+    const bad = blockingErrs();
+    if (bad.length) flash(msg, `Turned off because ${bad.map((k) => SOURCES[k].path).join(', ')} failed to load (see above) — an export would be incomplete and an import could overwrite data you can't see.`, false);
+    return bad.length > 0;
+  };
   return el('section', {},
     el('h2', { text: '4 · Backup & import' }),
-    el('p', { class: 'help', text: 'Export saves everything (answers as hashes) to a file on your computer. Keep it OUT of the repo. For import, any day may include "answer": "plain text" instead of "answerHash" — it is hashed on import. Households with no "code" get a new random link.' }),
-    loadOk ? null : el('p', { class: 'small bad', text: 'Export and import are turned off because some content failed to load (see the messages above) — an export would be incomplete.' }),
-    el('div', { class: 'toolbar' }, el('button', { class: 'btn', type: 'button', text: 'Export JSON', disabled: !loadOk, onclick: exportJSON })),
+    el('p', { class: 'help', text: 'Export saves everything to a file on your computer, including the answers in plain text where saved — keep it private and OUT of the repo. For import, any day may include "answer": "plain text" (hashed on import, and shown here) or just "answerHash". Households with no "code" get a new random link.' }),
+    el('div', { class: 'toolbar' }, el('button', { class: 'btn', type: 'button', text: 'Export JSON', onclick: () => { if (!blocked()) exportJSON(); } })),
     el('label', { text: 'Import JSON (paste or choose a file):' }), file, ta,
     el('div', { class: 'toolbar' }, el('button', {
-      class: 'btn btn-primary', type: 'button', text: 'Import', disabled: !loadOk, onclick: async (e) => {
+      class: 'btn btn-primary', type: 'button', text: 'Import', onclick: async (e) => {
+        if (blocked()) return;
         if (!confirm('Import will overwrite matching days, schedule and households. Continue?')) return;
         const btn = e.currentTarget;
         btn.disabled = true;
@@ -553,10 +711,10 @@ async function main() {
   const user = await requireAdmin(root);
   if (!user) return;
   root.replaceChildren(el('p', { class: 'muted', text: 'Loading current content from Firestore…' }));
-  await loadAll();
+  await startSources();
   root.replaceChildren(
     el('h1', { text: 'LOAD CONTENT' }),
-    el('p', { class: 'help', text: 'Everything you enter here is stored in Firestore only. Answers are normalized (UPPERCASE, no spaces or punctuation) and hashed before saving.' }),
+    el('p', { class: 'help', text: 'Everything you enter here is stored in Firestore only. Players are checked against a hash of each answer (normalized: UPPERCASE, no spaces or punctuation); a plain copy is kept where only Mastermind accounts can read it.' }),
     loadBanner(),
     scheduleSection(),
     householdsSection(),

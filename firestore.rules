@@ -141,6 +141,12 @@ service cloud.firestore {
       allow read, write: if isAdmin();
     }
 
+    // Plain-text copy of each answer, so the content loader can show what
+    // was entered. Admins only — players are checked against answers/{n}.
+    match /answerText/{n} {
+      allow read, write: if isAdmin();
+    }
+
     // Code-piece letters (+ Day 8 message). Readable after your household solves that day.
     match /reveals/{n} {
       allow get: if isAdmin()
