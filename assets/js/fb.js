@@ -7,7 +7,7 @@ export {
   signInAnonymously, signInWithEmailAndPassword, signOut,
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 export {
-  doc, collection, getDoc, getDocs, setDoc, updateDoc, deleteDoc, onSnapshot,
+  doc, collection, getDoc, getDocs, getDocFromServer, setDoc, updateDoc, deleteDoc, onSnapshot,
   runTransaction, writeBatch, serverTimestamp, deleteField, arrayUnion, arrayRemove, Timestamp,
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 
