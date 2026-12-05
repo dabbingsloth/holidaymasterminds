@@ -8,12 +8,11 @@ export default function physical(ctx) {
     el('div', { class: 'notice' },
       el('p', {}, el('span', { class: 'stamp big', text: `Box #${n}` })),
       el('p', { class: 'head', text: `Physical mission — open box #${n}.` }),
-      el('p', { class: 'muted', text: 'Complete the mission inside the box. It will give you a code-piece letter.' })),
+      el('p', { class: 'muted', text: 'Solve the puzzle inside the box, then enter your answer here. HQ will send your code-piece letter.' })),
     answerBox(ctx, {
-      label: `Code-piece letter from box #${n}:`,
-      button: 'Confirm',
-      maxlength: 12,
-      denied: `That doesn't match. Check box #${n} again, Agent.`,
+      label: `Your answer for box #${n}:`,
+      button: 'Submit',
+      denied: `That's not it. Look at box #${n} again, Agent.`,
     }),
   );
   if (n === 12) vault(ctx);

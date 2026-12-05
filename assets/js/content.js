@@ -44,6 +44,7 @@ const EXTRA = {
   ],
 };
 const ANSWER_HELP = {
+  physical: 'The answer to the puzzle inside the box (NOT the code-piece letter — players get the letter after answering).',
   login: 'The passphrase.',
   nothing: 'The word the five fragments make.',
   vigenere: 'The full DECODED phrase (spaces/punctuation are ignored when checking).',
@@ -472,10 +473,9 @@ async function saveDay(n, data, { letter, message, answer, answerHash }) {
   b.set(doc(db, 'days', key), dayDoc, { merge: true }); // keep any fields this form doesn't know about
   b.set(doc(db, 'reveals', key), revealDoc, { merge: true });
 
-  const plain = type !== 'physical' && answer && normalize(answer) ? String(answer).trim() : '';
+  const plain = answer && normalize(answer) ? String(answer).trim() : '';
   let hash = '';
-  if (type === 'physical') hash = normalize(letter) ? await sha256Hex(normalize(letter)) : '';
-  else if (plain) hash = await sha256Hex(normalize(plain));
+  if (plain) hash = await sha256Hex(normalize(plain));
   else if (answerHash) hash = answerHash;
   if (hash) b.set(doc(db, 'answers', key), { hash });
 
@@ -528,7 +528,7 @@ function dayView(n) {
     const letter = el('input', { type: 'text', value: (r || {}).letter || '', maxlength: 12, style: 'text-transform:uppercase' });
     const message = type === 'safe' ? el('input', { type: 'text', value: r ? (r.message || '') : SAFE_DEFAULT }) : null;
     const storedText = (store.answerText[key] || {}).text || '';
-    const answer = type !== 'physical' ? el('input', { type: 'text', autocomplete: 'off', value: storedText }) : null;
+    const answer = el('input', { type: 'text', autocomplete: 'off', value: storedText });
     const answerHelp = el('p', { class: 'help' });
     const status = el('span', { class: 'small' });
     const titleTag = el('span', { class: 'muted small' });
@@ -542,7 +542,11 @@ function dayView(n) {
     if (answer) {
       const say = (ok, text) => { answerHelp.className = 'help ' + (ok ? 'ok' : 'bad'); answerHelp.textContent = `${ANSWER_HELP[type]} ${text}`; };
       if (!hash) say(false, `✗ No answer on file yet (answers/${n}).`);
-      else if (loadErr.answerText) say(true, `✔ An answer is on file in answers/${n}, but it can't be shown until the current firestore.rules are published (answerText/${n}). Leave blank to keep it.`);
+      else if (type === 'physical' && !storedText) {
+        // Before Dec 2026 a physical box's answer WAS its code-piece letter.
+        say(true, `✔ An answer is on file in answers/${n}. Type it once more and save to make it show here. Leave blank to keep it.`);
+        sha256Hex(normalize((r || {}).letter)).then((h) => { if (h === hash) say(false, `⚠ Players currently have to type the code-piece letter. Type the answer to the puzzle inside box #${n} and save Day ${n}.`); });
+      } else if (loadErr.answerText) say(true, `✔ An answer is on file in answers/${n}, but it can't be shown until the current firestore.rules are published (answerText/${n}). Leave blank to keep it.`);
       else if (!storedText) say(true, `✔ An answer is on file in answers/${n}, but only as a hash (it was saved before answers were kept visibly). Type it once more and save to make it show here. Leave blank to keep it.`);
       else {
         say(true, `Checking answerText/${n} against answers/${n}…`);
@@ -559,18 +563,18 @@ function dayView(n) {
       if (type === 'nothing' && data.fragments.some((x) => !x)) throw new Error('All 5 fragments are required.');
       if (type === 'safe' && answer.value.trim() && !/^\d{6}$/.test(answer.value.trim())) throw new Error('Safe code must be exactly 6 digits.');
       const { paths, note } = await saveDay(n, data, { letter: letter.value, message: message ? message.value : '', answer: answer ? answer.value : '' });
-      return savedText(`Day ${n}`, paths) + note + (type !== 'physical' && !(store.answers[key] || {}).hash ? ' (No answer set yet!)' : '');
+      return savedText(`Day ${n}`, paths) + note + (!(store.answers[key] || {}).hash ? ' (No answer set yet!)' : '');
     }, view);
 
     const form = el('details', { class: 'dayform' },
       el('summary', {}, `Day ${pad2(n)} · ${TYPE_LABEL[type]}`, titleTag, status, track.badge),
-      el('p', { class: 'help', text: `Reads & writes: days/${n}, reveals/${n}, answers/${n}${type !== 'physical' ? `, answerText/${n}` : ''}` }),
+      el('p', { class: 'help', text: `Reads & writes: days/${n}, reveals/${n}, answers/${n}, answerText/${n}` }),
       stale,
       d.type && d.type !== type ? el('p', { class: 'small bad', text: `days/${n} says type "${d.type}"; saving will set it to "${type}".` }) : null,
       ...fields.map((f) => f.node),
       extras.length ? el('p', { class: 'help', text: `Also in days/${n} but not editable here (kept when you save): ${extras.join(', ')}` }) : null,
       el('div', { class: 'grid2' },
-        el('div', {}, el('label', { text: type === 'physical' ? `Code-piece letter (also the answer they type for box #${n}):` : 'Code-piece letter revealed on solve:' }), letter),
+        el('div', {}, el('label', { text: 'Code-piece letter (revealed after the right answer):' }), letter),
         answer ? el('div', {},
           el('label', { text: 'Answer (stored as a hash for players, plus a copy only you two can read):' }), answer, answerHelp) : null),
       encryptHelper,
