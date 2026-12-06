@@ -211,6 +211,9 @@ details.hint p { padding: 10px 12px; border-left: 4px solid var(--red); backgrou
 .terminal label { color: #d9f2c4; }
 .terminal input { background: #0e0c09 !important; color: #d9f2c4 !important; border-color: #4f6b43 !important; letter-spacing: .2em; }
 .terminal .feedback.denied { color: #ff5a4f; }
+.terminal .transmission { margin: 0 0 1em; padding: 12px 14px; border: 1px dashed #4f6b43; text-align: center; }
+.terminal .transmission .small { margin: 0 0 .4em; letter-spacing: .25em; color: #9fbf8f; }
+.terminal .transmission .cipher { margin: 0; font-family: var(--head); font-size: clamp(1.3rem, 5vw, 1.9rem); letter-spacing: .18em; line-height: 1.4; color: #9fff8a; word-break: break-word; }
 .terminal .granted { color: #9fff8a; font-family: var(--head); font-size: 1.3rem; }
 
 /* ---------- Day 4: nothing here ---------- */

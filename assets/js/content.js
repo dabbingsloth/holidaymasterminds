@@ -30,7 +30,10 @@ const COMMON = [
 ];
 const EXTRA = {
   physical: [],
-  login: [{ k: 'prompt', label: 'Text on the login terminal', kind: 'text' }],
+  login: [
+    { k: 'ciphertext', label: 'Intercepted message (ciphertext) — shown big on the terminal', kind: 'text' },
+    { k: 'prompt', label: 'Text on the login terminal (optional)', kind: 'text' },
+  ],
   nothing: [{ k: 'fragments', label: 'The 5 fragments, in order (one per box)', kind: 'five' }],
   vigenere: [{ k: 'ciphertext', label: 'Intercepted ciphertext', kind: 'textarea' }],
   safe: [],
@@ -45,7 +48,7 @@ const EXTRA = {
 };
 const ANSWER_HELP = {
   physical: 'The answer to the puzzle inside the box (NOT the code-piece letter — players get the letter after answering).',
-  login: 'The passphrase.',
+  login: 'The decoded message (spaces and punctuation are ignored when checking).',
   nothing: 'The word the five fragments make.',
   vigenere: 'The full DECODED phrase (spaces/punctuation are ignored when checking).',
   safe: 'The 6-digit code.',

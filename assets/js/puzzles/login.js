@@ -1,4 +1,4 @@
-// Day 2 — Agent Login
+// Day 2 — Agent Login: decode the intercepted message (from Firestore days/2.ciphertext) with the Day 1 cipher wheel.
 import { el, shake } from '../common.js';
 
 export default function login(ctx) {
@@ -7,8 +7,11 @@ export default function login(ctx) {
   const msg = el('p', { class: 'feedback', role: 'status', 'aria-live': 'polite' });
   const form = el('form', { class: 'terminal' },
     el('h2', { text: '> SECURE TERMINAL // AGENT LOGIN' }),
-    el('p', { text: ctx.day.prompt || 'Enter your passphrase to continue.' }),
-    el('label', { for: 'pass', text: 'Passphrase:' }),
+    ctx.day.ciphertext ? el('div', { class: 'transmission' },
+      el('p', { class: 'small', text: 'INTERCEPTED TRANSMISSION' }),
+      el('p', { class: 'cipher', text: ctx.day.ciphertext })) : null,
+    el('p', { text: ctx.day.prompt || 'Decode the intercepted transmission with your cipher wheel and enter the message to continue.' }),
+    el('label', { for: 'pass', text: 'Decoded message:' }),
     input,
     el('p', {}, btn),
     msg);
@@ -20,7 +23,7 @@ export default function login(ctx) {
     msg.textContent = 'Verifying…';
     const r = await ctx.submit(input.value);
     btn.disabled = false;
-    if (r.status === 'empty') { msg.textContent = 'Passphrase required.'; return; }
+    if (r.status === 'empty') { msg.textContent = 'Message required.'; return; }
     if (r.status === 'correct') { granted(); return; }
     msg.className = 'feedback denied';
     msg.textContent = r.status === 'wrong' ? 'ACCESS DENIED. Agent flagged.' : (r.message || 'Connection error.');
