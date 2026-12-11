@@ -2,7 +2,7 @@
 // Everything is written straight to Firestore — nothing here ends up in the repo.
 //
 // Firestore paths (read on load and kept live; written on save):
-//   1 · Schedule    config/schedule                      { start, meetup, unlock{1..12} }
+//   1 · Meetup      config/schedule                      { meetup }
 //   2 · Households  households/{code}                    { name, gentle, early[], createdAt, start?, unlock{1..12}? }
 //                   finals/{code}                        { word }
 //                   progress/{code}  (created once only) { solved, lastSolved, lastActive }
@@ -229,7 +229,7 @@ function bannerContent() {
   const s = store;
   const ok = (k, text) => (loadErr[k] ? `✗ ${SOURCES[k].path} failed` : text);
   const parts = [
-    ok('schedule', s.schedule ? `schedule set (Day 1 = ${s.schedule.start || '—'})` : 'no schedule saved yet'),
+    ok('schedule', s.schedule && s.schedule.meetup ? `meetup = ${s.schedule.meetup}` : 'no meetup date yet'),
     ok('households', `${Object.keys(s.households).length} household(s)`),
     ok('finals', `${Object.keys(s.finals).length} final word doc(s)`),
     ok('days', `${Object.keys(s.days).length}/12 day(s)`),
@@ -264,13 +264,20 @@ function randomCode() {
 const playLink = (code) => new URL(`../play/?h=${code}`, location.href).href;
 
 // ---------------- schedule ----------------
-async function saveSchedule(start, meetup) {
+// Unlock times are per household (set on each household's dashboard card).
+// config/schedule now only holds the meetup date for the Day 12 message.
+async function saveSchedule(meetup) {
+  const ref = doc(db, 'config', 'schedule');
+  await setDoc(ref, { meetup }, { merge: true });
+  [store.schedule] = await verify([{ ref, expected: { meetup } }]);
+}
+
+/** Saves a household's own Day 1 date and its 12 unlock times. */
+async function saveHouseholdStart(code, start) {
   const times = unlockTimes(start);
   const unlock = {};
   for (let n = 1; n <= 12; n++) unlock[String(n)] = Timestamp.fromMillis(times[n]);
-  const ref = doc(db, 'config', 'schedule');
-  await setDoc(ref, { start, meetup, unlock });
-  [store.schedule] = await verify([{ ref, expected: { start, meetup } }]);
+  await setDoc(doc(db, 'households', code), { start, unlock }, { merge: true });
 }
 
 function scheduleSection() {
@@ -282,41 +289,23 @@ function scheduleSection() {
   view.draw = () => {
     const s = store.schedule || {};
     const src = sourceStatus(['schedule'], 'config/schedule');
-    const start = el('input', { type: 'date', id: 'start', value: s.start || '' });
     const meetup = el('input', { type: 'text', id: 'meetup', value: s.meetup || '' });
-    const list = el('ol', { class: 'small' });
-    const drawList = () => {
-      list.replaceChildren();
-      if (!start.value) return;
-      const t = unlockTimes(start.value);
-      for (let n = 1; n <= 12; n++) list.append(el('li', { text: `Day ${n}: ${fmtPT(t[n])} PT` }));
-    };
-    start.addEventListener('input', drawList);
-    track.watch(start); track.watch(meetup);
+    track.watch(meetup);
     track.clear();
     stale.replaceChildren();
-    drawList();
-    const save = (btn, startVal) => {
-      if (!startVal) { flash(msg, 'Pick a start date.', false); return; }
-      runSave(btn, msg, async () => {
-        await saveSchedule(startVal, meetup.value.trim());
-        return savedText('Schedule', ['config/schedule']);
-      }, view);
-    };
-    const btn = (text, cls, getStart) => el('button', { class: cls, type: 'button', text, disabled: !src.ok, onclick: (e) => save(e.currentTarget, getStart()) });
+    const save = (btn) => runSave(btn, msg, async () => {
+      await saveSchedule(meetup.value.trim());
+      return savedText('Meetup date', ['config/schedule']);
+    }, view);
     wrap.replaceChildren(...[
-      el('h2', {}, '1 · Schedule ', track.badge),
+      el('h2', {}, '1 · Meetup ', track.badge),
       src.node,
       stale,
-      s.start || !src.ok ? null : el('p', { class: 'small bad', text: 'No schedule saved in Firestore yet.' }),
-      el('div', { class: 'grid2' },
-        el('div', {}, el('label', { for: 'start', text: 'Day 1 date (unlocks at midnight Pacific):' }), start),
-        el('div', {}, el('label', { for: 'meetup', text: 'Meetup date (shown in the Day 12 final message, e.g. "Christmas Day, Dec 25"):' }), meetup)),
+      el('p', { class: 'small muted', text: 'Each household runs on its own start date. Set it with "Set start date" on that household\'s card on the dashboard. A household with no start date stays sealed.' }),
+      el('div', {}, el('label', { for: 'meetup', text: 'Meetup date (shown in the Day 12 final message, e.g. "Christmas Day, Dec 25"):' }), meetup),
       el('div', { class: 'toolbar' },
-        btn('Save schedule', 'btn btn-primary', () => start.value),
-        btn('TEST: start today', 'btn btn-small', () => todayPT(0)),
-        btn('TEST: open all 12 days', 'btn btn-small', () => todayPT(-11))),
-      msg, list].filter(Boolean));
+        el('button', { class: 'btn btn-primary', type: 'button', text: 'Save meetup date', disabled: !src.ok, onclick: (e) => save(e.currentTarget) })),
+      msg].filter(Boolean));
   };
   views.push(view);
   view.draw();
@@ -639,9 +628,9 @@ function vigenereHelper(cipherInput, answerInput) {
 // ---------------- JSON backup / import ----------------
 function exportJSON() {
   const out = {
-    schedule: store.schedule ? { start: store.schedule.start, meetup: store.schedule.meetup } : null,
+    schedule: store.schedule ? { meetup: store.schedule.meetup || '' } : null,
     days: {},
-    households: Object.entries(store.households).map(([code, h]) => ({ code, name: h.name, gentle: !!h.gentle, finalWord: (store.finals[code] || {}).word || '' })),
+    households: Object.entries(store.households).map(([code, h]) => ({ code, name: h.name, gentle: !!h.gentle, finalWord: (store.finals[code] || {}).word || '', ...(h.start ? { start: h.start } : {}) })),
   };
   for (let n = 1; n <= 12; n++) {
     if (!store.days[n] && !store.reveals[n]) continue;
@@ -669,7 +658,7 @@ async function importJSON(text, msg) {
     try { await fn(); done.push(label); }
     catch (e) { throw new Error(`${label} failed after ${done.length} step(s) succeeded${done.length ? ` (${done.join(', ')})` : ''}: ${describeError(e)}`); }
   };
-  if (data.schedule && data.schedule.start) await step('schedule', () => saveSchedule(data.schedule.start, data.schedule.meetup || ''));
+  if (data.schedule && data.schedule.meetup) await step('meetup date', () => saveSchedule(data.schedule.meetup));
   for (const [k, v] of Object.entries(data.days || {})) {
     const n = Number(k);
     if (!(n >= 1 && n <= 12)) continue;
@@ -677,9 +666,12 @@ async function importJSON(text, msg) {
     await step(`Day ${n}`, () => saveDay(n, fields, { letter: letter || '', message, answer, answerHash }));
   }
   for (const h of data.households || []) {
-    await step(`household "${h.name}"`, () => (h.code && store.households[h.code]
-      ? saveHousehold(h.code, h.name, h.gentle, h.finalWord || '')
-      : createHousehold(h.name, h.gentle, h.finalWord || '', h.code || randomCode())));
+    await step(`household "${h.name}"`, async () => {
+      const code = h.code && store.households[h.code]
+        ? (await saveHousehold(h.code, h.name, h.gentle, h.finalWord || ''), h.code)
+        : await createHousehold(h.name, h.gentle, h.finalWord || '', h.code || randomCode());
+      if (h.start) await saveHouseholdStart(code, h.start);
+    });
   }
   dirty.clear();
   flash(msg, `✔ Import complete at ${clock()} — ${done.length} item(s) saved and confirmed in Firestore. Reloading…`);

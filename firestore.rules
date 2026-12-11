@@ -41,14 +41,12 @@ service cloud.firestore {
 
     // Day n is open for household h when Google's server clock has passed
     // the unlock time, OR an admin unlocked it early for that household.
-    // A household with its own "unlock" map (its own Day 1 date) follows
-    // that; otherwise it follows the shared config/schedule.
+    // Each household has its own "unlock" map (from its own Day 1 date, set
+    // on the dashboard). No start date set = everything stays sealed.
     function dayOpen(h, n) {
       let hh = get(/databases/$(database)/documents/households/$(h)).data;
       return n in hh.early
-        || ('unlock' in hh && request.time >= hh.unlock[n])
-        || (!('unlock' in hh)
-            && request.time >= get(/databases/$(database)/documents/config/schedule).data.unlock[n]);
+        || ('unlock' in hh && request.time >= hh.unlock[n]);
     }
 
     function solvedSummary(h) {
@@ -128,7 +126,7 @@ service cloud.firestore {
     //  Collections
     // =================================================================
 
-    // Unlock times + meetup date. Anyone signed in may read (countdowns).
+    // Meetup date (Day 12 message). Anyone signed in may read.
     match /config/{docId} {
       allow read: if signedIn();
       allow write: if isAdmin();

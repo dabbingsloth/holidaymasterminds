@@ -18,10 +18,10 @@ let user;
 let raf = 0;
 
 const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; render(); }); };
-/** Unlock time for day n: the household's own schedule if set, else the shared one (code omitted = shared). */
+/** Unlock time for day n from the household's own schedule (Infinity if no start date set). */
 const unlockAt = (n, code) => {
-  const own = code && households[code] && households[code].unlock;
-  const t = own ? own[String(n)] : (sched && sched.unlock && sched.unlock[String(n)]);
+  const own = households[code] && households[code].unlock;
+  const t = own && own[String(n)];
   return t ? t.toMillis() : Infinity;
 };
 
@@ -40,7 +40,7 @@ async function setHouseholdStart(code) {
 }
 
 async function clearHouseholdStart(code) {
-  if (!confirm(`Put ${households[code].name} back on the shared schedule?`)) return;
+  if (!confirm(`Clear ${households[code].name}'s start date? Every day they haven't been unlocked early for will seal again.`)) return;
   try {
     await updateDoc(doc(db, 'households', code), { start: deleteField(), unlock: deleteField() });
   } catch (e) { alert('Could not clear the start date: ' + (e.message || e)); }
@@ -143,14 +143,13 @@ function card(code) {
     el('h2', {}, hh.name || code, hh.gentle ? el('span', { class: 'tag', text: 'gentle' }) : null),
     el('p', { class: 'small' }, `Solved ${count}/12 · Last active ${relTime(ms(p.lastActive))}`),
     el('p', { class: 'head', text: 'Code: ' + pieces }),
-    el('p', { class: 'small' },
-      hh.unlock
-        ? `Own schedule: Day 1 = ${fmtPT(unlockAt(1, code), { weekday: 'short', month: 'short', day: 'numeric' })}, Day 12 = ${fmtPT(unlockAt(12, code), { weekday: 'short', month: 'short', day: 'numeric' })}`
-        : 'Shared schedule' + (isFinite(unlockAt(1)) ? ` (Day 1 = ${fmtPT(unlockAt(1), { weekday: 'short', month: 'short', day: 'numeric' })})` : '')),
+    hh.unlock
+      ? el('p', { class: 'small', text: `Day 1 = ${fmtPT(unlockAt(1, code), { weekday: 'short', month: 'short', day: 'numeric' })} · Day 12 = ${fmtPT(unlockAt(12, code), { weekday: 'short', month: 'short', day: 'numeric' })}` })
+      : el('p', { class: 'small bad', text: 'No start date yet — all days sealed.' }),
     el('div', { class: 'toolbar' }, copy,
       el('a', { class: 'btn btn-small', href: playLink(code), target: '_blank', text: 'Open as them' }),
-      el('button', { class: 'btn btn-small', type: 'button', text: hh.unlock ? 'Change start date' : 'Set own start date', onclick: () => setHouseholdStart(code) }),
-      hh.unlock ? el('button', { class: 'btn btn-small', type: 'button', text: 'Use shared schedule', onclick: () => clearHouseholdStart(code) }) : null),
+      el('button', { class: 'btn btn-small', type: 'button', text: hh.unlock ? 'Change start date' : 'Set start date', onclick: () => setHouseholdStart(code) }),
+      hh.unlock ? el('button', { class: 'btn btn-small', type: 'button', text: 'Clear start date', onclick: () => clearHouseholdStart(code) }) : null),
     el('table', {},
       el('thead', {}, el('tr', {}, ['Day', 'Status', 'Wrong', 'Ltr', ''].map((t) => el('th', { text: t })))),
       el('tbody', {}, Array.from({ length: 12 }, (_, i) => dayRow(code, i + 1)))));
@@ -158,7 +157,6 @@ function card(code) {
 
 function render() {
   const codes = Object.keys(households).sort((a, b) => ms(households[a].createdAt) - ms(households[b].createdAt));
-  const firstUnlock = unlockAt(1);
   root.replaceChildren(
     el('div', { class: 'toolbar' },
       el('h1', { style: 'margin:0;flex:1', text: 'MASTERMIND MODE' }),
@@ -168,7 +166,7 @@ function render() {
       el('button', { class: 'btn btn-small', type: 'button', text: 'Sign out', onclick: logout })),
     el('p', { class: 'small muted' },
       `Signed in as ${user.email}. `,
-      isFinite(firstUnlock) ? `Shared schedule: Day 1 unlocks ${fmtPT(firstUnlock)} PT. Meetup: ${(sched && sched.meetup) || '—'}.` : 'Schedule not set — go to Load content.'),
+      `Each household runs on its own start date (set it on their card). Meetup: ${(sched && sched.meetup) || '— (set in Load content)'}.`),
     codes.length
       ? el('div', { class: 'hh-grid' }, codes.map(card))
       : el('p', { class: 'notice', text: 'No households yet. Go to "Load content" to create them.' }),
