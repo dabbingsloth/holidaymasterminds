@@ -3,7 +3,7 @@
 //
 // Firestore paths (read on load and kept live; written on save):
 //   1 · Schedule    config/schedule                      { start, meetup, unlock{1..12} }
-//   2 · Households  households/{code}                    { name, gentle, early[], createdAt }
+//   2 · Households  households/{code}                    { name, gentle, early[], createdAt, start?, unlock{1..12}? }
 //                   finals/{code}                        { word }
 //                   progress/{code}  (created once only) { solved, lastSolved, lastActive }
 //   3 · 12 days     days/{n}                             { title, brief, hint, gentleHint, …type fields, type }

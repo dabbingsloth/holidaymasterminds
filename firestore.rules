@@ -41,9 +41,14 @@ service cloud.firestore {
 
     // Day n is open for household h when Google's server clock has passed
     // the unlock time, OR an admin unlocked it early for that household.
+    // A household with its own "unlock" map (its own Day 1 date) follows
+    // that; otherwise it follows the shared config/schedule.
     function dayOpen(h, n) {
-      return request.time >= get(/databases/$(database)/documents/config/schedule).data.unlock[n]
-        || n in get(/databases/$(database)/documents/households/$(h)).data.early;
+      let hh = get(/databases/$(database)/documents/households/$(h)).data;
+      return n in hh.early
+        || ('unlock' in hh && request.time >= hh.unlock[n])
+        || (!('unlock' in hh)
+            && request.time >= get(/databases/$(database)/documents/config/schedule).data.unlock[n]);
     }
 
     function solvedSummary(h) {
@@ -154,7 +159,7 @@ service cloud.firestore {
       allow list, write: if isAdmin();
     }
 
-    // Household settings (name, gentle mode, early unlocks). Admin-only writes.
+    // Household settings (name, gentle mode, early unlocks, own start date). Admin-only writes.
     match /households/{h} {
       allow get: if isAdmin() || isMember(h);
       allow list, write: if isAdmin();

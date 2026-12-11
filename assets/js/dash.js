@@ -1,9 +1,9 @@
 // Mastermind dashboard: live progress for all households + per-household overrides.
 import {
   db, doc, collection, onSnapshot, updateDoc, writeBatch,
-  serverTimestamp, deleteField, arrayUnion, arrayRemove,
+  serverTimestamp, deleteField, arrayUnion, arrayRemove, Timestamp,
 } from './fb.js';
-import { el, pad2, fmtPT, relTime, TYPES } from './common.js';
+import { el, pad2, fmtPT, relTime, TYPES, unlockTimes, todayPT } from './common.js';
 import { lockedUntil } from './answer.js';
 import { requireAdmin, logout } from './admin-auth.js';
 
@@ -18,7 +18,33 @@ let user;
 let raf = 0;
 
 const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; render(); }); };
-const unlockAt = (n) => (sched && sched.unlock && sched.unlock[String(n)] ? sched.unlock[String(n)].toMillis() : Infinity);
+/** Unlock time for day n: the household's own schedule if set, else the shared one (code omitted = shared). */
+const unlockAt = (n, code) => {
+  const own = code && households[code] && households[code].unlock;
+  const t = own ? own[String(n)] : (sched && sched.unlock && sched.unlock[String(n)]);
+  return t ? t.toMillis() : Infinity;
+};
+
+async function setHouseholdStart(code) {
+  const hh = households[code];
+  const v = prompt(`Day 1 date for ${hh.name} (YYYY-MM-DD). Day 1 unlocks at midnight Pacific that day, then one day per night.\n\nToday is ${todayPT(0)}.`, hh.start || todayPT(0));
+  if (v == null) return;
+  const start = v.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || isNaN(Date.parse(start))) { alert('Please use the format YYYY-MM-DD, e.g. ' + todayPT(0)); return; }
+  const times = unlockTimes(start);
+  const unlock = {};
+  for (let n = 1; n <= 12; n++) unlock[String(n)] = Timestamp.fromMillis(times[n]);
+  try {
+    await updateDoc(doc(db, 'households', code), { start, unlock });
+  } catch (e) { alert('Could not save the start date: ' + (e.message || e)); }
+}
+
+async function clearHouseholdStart(code) {
+  if (!confirm(`Put ${households[code].name} back on the shared schedule?`)) return;
+  try {
+    await updateDoc(doc(db, 'households', code), { start: deleteField(), unlock: deleteField() });
+  } catch (e) { alert('Could not clear the start date: ' + (e.message || e)); }
+}
 const playLink = (code) => new URL(`../play/?h=${code}`, location.href).href;
 const ms = (ts) => (ts && ts.toMillis ? ts.toMillis() : 0);
 
@@ -76,14 +102,15 @@ function dayRow(code, n) {
   const solvedTs = (p.solved || {})[key];
   const solved = !!solvedTs;
   const lock = lockedUntil(n, st);
-  const open = early || Date.now() >= unlockAt(n);
+  const at = unlockAt(n, code);
+  const open = early || Date.now() >= at;
   const wrong = Math.max(0, (st.tries || 0) - (st.solvedAt && !st.byAdmin ? 1 : 0));
 
   let status;
   if (solved) status = el('span', { class: 'ok', text: '✔ ' + fmtPT(ms(solvedTs), { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + (st.byAdmin ? ' (HQ)' : '') });
   else if (lock > Date.now()) status = el('span', { class: 'bad', text: 'LOCKED OUT til ' + fmtPT(lock, { hour: 'numeric', minute: '2-digit' }) });
-  else if (open) status = el('span', { text: early && Date.now() < unlockAt(n) ? 'open ★early' : 'open' });
-  else status = el('span', { class: 'muted', text: 'sealed' });
+  else if (open) status = el('span', { text: early && Date.now() < at ? 'open ★early' : 'open' });
+  else status = el('span', { class: 'muted', text: isFinite(at) ? 'sealed til ' + fmtPT(at, { month: 'short', day: 'numeric' }) : 'sealed' });
 
   const sel = el('select', { 'aria-label': `Action for day ${n}` },
     el('option', { value: '', text: '⋯' }),
@@ -116,8 +143,14 @@ function card(code) {
     el('h2', {}, hh.name || code, hh.gentle ? el('span', { class: 'tag', text: 'gentle' }) : null),
     el('p', { class: 'small' }, `Solved ${count}/12 · Last active ${relTime(ms(p.lastActive))}`),
     el('p', { class: 'head', text: 'Code: ' + pieces }),
+    el('p', { class: 'small' },
+      hh.unlock
+        ? `Own schedule: Day 1 = ${fmtPT(unlockAt(1, code), { weekday: 'short', month: 'short', day: 'numeric' })}, Day 12 = ${fmtPT(unlockAt(12, code), { weekday: 'short', month: 'short', day: 'numeric' })}`
+        : 'Shared schedule' + (isFinite(unlockAt(1)) ? ` (Day 1 = ${fmtPT(unlockAt(1), { weekday: 'short', month: 'short', day: 'numeric' })})` : '')),
     el('div', { class: 'toolbar' }, copy,
-      el('a', { class: 'btn btn-small', href: playLink(code), target: '_blank', text: 'Open as them' })),
+      el('a', { class: 'btn btn-small', href: playLink(code), target: '_blank', text: 'Open as them' }),
+      el('button', { class: 'btn btn-small', type: 'button', text: hh.unlock ? 'Change start date' : 'Set own start date', onclick: () => setHouseholdStart(code) }),
+      hh.unlock ? el('button', { class: 'btn btn-small', type: 'button', text: 'Use shared schedule', onclick: () => clearHouseholdStart(code) }) : null),
     el('table', {},
       el('thead', {}, el('tr', {}, ['Day', 'Status', 'Wrong', 'Ltr', ''].map((t) => el('th', { text: t })))),
       el('tbody', {}, Array.from({ length: 12 }, (_, i) => dayRow(code, i + 1)))));
@@ -135,7 +168,7 @@ function render() {
       el('button', { class: 'btn btn-small', type: 'button', text: 'Sign out', onclick: logout })),
     el('p', { class: 'small muted' },
       `Signed in as ${user.email}. `,
-      isFinite(firstUnlock) ? `Day 1 unlocks ${fmtPT(firstUnlock)} PT. Meetup: ${(sched && sched.meetup) || '—'}.` : 'Schedule not set — go to Load content.'),
+      isFinite(firstUnlock) ? `Shared schedule: Day 1 unlocks ${fmtPT(firstUnlock)} PT. Meetup: ${(sched && sched.meetup) || '—'}.` : 'Schedule not set — go to Load content.'),
     codes.length
       ? el('div', { class: 'hh-grid' }, codes.map(card))
       : el('p', { class: 'notice', text: 'No households yet. Go to "Load content" to create them.' }),

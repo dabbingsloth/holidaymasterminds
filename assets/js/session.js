@@ -60,8 +60,10 @@ export async function startSession() {
   return { user, admin, h, household, sched, gentle };
 }
 
+/** Unlock time for day n: the household's own schedule if it has one, else the shared one. */
 export function unlockMs(S, n) {
-  const t = S.sched && S.sched.unlock && S.sched.unlock[String(n)];
+  const own = S.household && S.household.unlock;
+  const t = own ? own[String(n)] : (S.sched && S.sched.unlock && S.sched.unlock[String(n)]);
   return t ? t.toMillis() : Infinity;
 }
 export function isEarly(S, n) {
